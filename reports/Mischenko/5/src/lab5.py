@@ -1,15 +1,18 @@
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-
-# парметры
+\
 A, B, C, D = 0.1, 0.5, 0.09, 0.5
 L, H = 8, 3                 
-EPOCHS = 2000
 TEST_FRAC = 0.25
 N = 200
 SEED = 42
-LR_CANDIDATES = [0.001, 0.01, 0.05, 0.1, 0.5]   
+LR_CANDIDATES = [0.001, 0.01, 0.05, 0.1, 0.5]
+
+TARGET_MSE = 1e-6          
+MAX_EPOCHS = 20000          
+PATIENCE = 500              
+MIN_DELTA = 1e-10          
 
 pd.set_option('display.max_rows', None)
 pd.set_option('display.max_columns', None)
@@ -60,20 +63,47 @@ def init_weights(seed):
     b2 = np.zeros((1, 1))
     return [W1, b1, W2, b2]
 
-def train(X, Y, lr, epochs, seed=SEED):
+def train(X, Y, lr, target_mse=TARGET_MSE, max_epochs=MAX_EPOCHS,
+          patience=PATIENCE, min_delta=MIN_DELTA, seed=SEED, verbose=False):
+    """Обучение до достижения target_mse или до срабатывания ранней остановки."""
     params = init_weights(seed)
     losses = []
-    for _ in range(epochs):
+    best_loss = float('inf')
+    best_params = [p.copy() for p in params]
+    epochs_no_improve = 0
+    reason = "max_epochs"
+
+    for epoch in range(1, max_epochs + 1):
         y_pred, cache = forward(X, *params)
         params, loss = backward(params, cache, y_pred, Y, lr)
         losses.append(loss)
-    return params, losses
+
+        if loss <= target_mse:
+            reason = f"target_mse ({target_mse})"
+            best_params = [p.copy() for p in params]
+            break
+
+        if best_loss - loss > min_delta:
+            best_loss = loss
+            best_params = [p.copy() for p in params]
+            epochs_no_improve = 0
+        else:
+            epochs_no_improve += 1
+            if epochs_no_improve >= patience:
+                reason = f"plateau (нет улучшения {patience} эпох)"
+                break
+
+        if verbose and epoch % 500 == 0:
+            print(f"  epoch {epoch:5d} | loss = {loss:.3e}")
+
+    if verbose:
+        print(f"  остановка: {reason}, эпох = {len(losses)}")
+    return best_params, losses, reason
 
 def predict(X, params):
     W1, b1, W2, b2 = params
     return sigmoid(X @ W1 + b1) @ W2 + b2
 
-# нормализация
 x = np.linspace(0, 20 * np.pi, N)
 y = A * np.cos(B * x) + C * np.sin(D * x)
 
@@ -81,36 +111,30 @@ split = int(N * (1 - TEST_FRAC))
 y_tr_raw, y_te_raw = y[:split], y[split:]
 x_tr_raw, x_te_raw = x[:split], x[split:]
 
-y_mean, y_std = y_tr_raw.mean(), y_tr_raw.std()
-y_tr = (y_tr_raw - y_mean) / y_std
-y_te = (y_te_raw - y_mean) / y_std
+X_tr, Y_tr_true = make_dataset(y_tr_raw, L)
+X_te, Y_te_true = make_dataset(y_te_raw, L)
 
-X_tr, Y_tr_n = make_dataset(y_tr, L)
-X_te, Y_te_n = make_dataset(y_te, L)
-
-Y_tr_true = Y_tr_n * y_std + y_mean
-Y_te_true = Y_te_n * y_std + y_mean
 x_tr_tgt = x_tr_raw[L:]
 x_te_tgt = x_te_raw[L:]
 
-# подбор альфа
 print("Подбор alpha (lr):")
 best_lr, best_mse = None, float('inf')
 for lr_try in LR_CANDIDATES:
-    p, _ = train(X_tr, Y_tr_n, lr_try, EPOCHS)
-    mse = np.mean((predict(X_te, p) - Y_te_n) ** 2)
-    print(f"  lr={lr_try:<6} | MSE_test = {mse:.6f}")
+    p, _, reason = train(X_tr, Y_tr_true, lr_try)
+    mse = np.mean((predict(X_te, p) - Y_te_true) ** 2)
+    print(f"  lr={lr_try:<6} | MSE_test = {mse:.3e} | stop: {reason}")
     if mse < best_mse:
         best_mse, best_lr = mse, lr_try
-print(f"\n>>> Лучшее alpha = {best_lr} (MSE_test = {best_mse:.6f})\n")
+print(f"\n>>> Лучшее alpha = {best_lr} (MSE_test = {best_mse:.3e})\n")
 
-# обучение с лучшим альфа
-params, loss_history = train(X_tr, Y_tr_n, best_lr, EPOCHS)
+print(f"Обучение с alpha = {best_lr}:")
+params, loss_history, stop_reason = train(X_tr, Y_tr_true, best_lr, verbose=True)
+print(f"Итог: остановка по «{stop_reason}», эпох = {len(loss_history)}, "
+      f"финальный loss = {loss_history[-1]:.3e}\n")
 
-train_pred = predict(X_tr, params) * y_std + y_mean
-test_pred  = predict(X_te, params) * y_std + y_mean
+train_pred = predict(X_tr, params)
+test_pred  = predict(X_te, params)
 
-# таблицы
 train_df = pd.DataFrame({
     "Эталонное значение": np.round(Y_tr_true.flatten(), 4),
     "Полученное значение": np.round(train_pred.flatten(), 4),
@@ -129,9 +153,8 @@ print(test_df.to_string())
 
 mae_tr = np.mean(np.abs(train_pred - Y_tr_true))
 mae_te = np.mean(np.abs(test_pred - Y_te_true))
-print(f"\nMAE train = {mae_tr:.4f} | MAE test = {mae_te:.4f}")
+print(f"\nMAE train = {mae_tr:.6f} | MAE test = {mae_te:.6f}")
 
-# графики
 plt.figure(figsize=(10, 4))
 plt.plot(x_tr_tgt, Y_tr_true, 'k', label="Эталон (train)")
 plt.plot(x_tr_tgt, train_pred, 'b--', label=f"Модель (train), α={best_lr}")
